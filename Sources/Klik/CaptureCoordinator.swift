@@ -5,8 +5,9 @@ import ScreenCaptureKit
 final class CaptureCoordinator {
     private let manager = CaptureManager()
     private let recorder = VideoRecordingManager()
-    private var regionSelector: RegionSelectorController?
-    private var windowPicker: WindowPickerController?
+    /// At most one selection overlay; see CaptureOverlayGate.
+    private var overlayGate = CaptureOverlayGate()
+    private var activeOverlay: CancellableCaptureOverlay?
     private var recordingControlBar: RecordingControlBar?
     private var isStoppingRecording = false
     private var isStartingRecording = false
@@ -44,7 +45,46 @@ final class CaptureCoordinator {
 
     var isRecording: Bool { recorder.isRecording }
 
+    /// True while a region selector / window picker is loading or on screen.
+    var isCaptureOverlayActive: Bool { overlayGate.isBusy }
+
+    /// Closes any open selection overlay (menu "Cancel Capture", re-press).
+    func cancelCaptureOverlay() {
+        overlayGate.cancel()
+        let overlay = activeOverlay
+        activeOverlay = nil
+        overlay?.cancel()
+    }
+
+    /// Returns a token for a new overlay attempt, or nil when one was already
+    /// open/preparing — that one is cancelled instead, so a second shortcut
+    /// press closes the selector rather than stacking a second one on top.
+    private func beginOverlayAttempt() -> UInt64? {
+        if let token = overlayGate.requestStart() { return token }
+        KlikLog("Klik: capture requested while a selection overlay is open — cancelling it")
+        let overlay = activeOverlay
+        activeOverlay = nil
+        overlay?.cancel()
+        return nil
+    }
+
+    private func presentOverlay(_ overlay: CancellableCaptureOverlay, token: UInt64) -> Bool {
+        guard overlayGate.present(token) else { return false }
+        activeOverlay = overlay
+        return true
+    }
+
+    private func endOverlayAttempt(_ token: UInt64) {
+        if overlayGate.finish(token) {
+            activeOverlay = nil
+        }
+    }
+
     func captureFullScreen() {
+        if overlayGate.isBusy {
+            cancelCaptureOverlay()
+            return
+        }
         Task {
             do {
                 let content = try await manager.shareableContent()
@@ -61,14 +101,15 @@ final class CaptureCoordinator {
     }
 
     func captureRegion() {
+        guard let token = beginOverlayAttempt() else { return }
         Task {
             do {
                 let content = try await manager.shareableContent()
                 let selector = RegionSelectorController()
-                self.regionSelector = selector
+                guard self.presentOverlay(selector, token: token) else { return }
                 selector.start { [weak self] selection in
                     guard let self else { return }
-                    self.regionSelector = nil
+                    self.endOverlayAttempt(token)
                     guard let selection else { return }
                     let display = self.findDisplay(for: selection.screen, in: content) ?? content.displays.first
                     guard let display else {
@@ -88,6 +129,7 @@ final class CaptureCoordinator {
                     }
                 }
             } catch {
+                endOverlayAttempt(token)
                 showError(error)
             }
         }
@@ -102,6 +144,7 @@ final class CaptureCoordinator {
     }
 
     func captureWindow() {
+        guard let token = beginOverlayAttempt() else { return }
         Task {
             do {
                 let content = try await manager.shareableContent()
@@ -112,10 +155,10 @@ final class CaptureCoordinator {
                         && window.isOnScreen
                 }
                 let picker = WindowPickerController(windows: pickable)
-                self.windowPicker = picker
+                guard self.presentOverlay(picker, token: token) else { return }
                 picker.start { [weak self] window in
                     guard let self else { return }
-                    self.windowPicker = nil
+                    self.endOverlayAttempt(token)
                     guard let window else { return }
                     Task {
                         do {
@@ -128,6 +171,7 @@ final class CaptureCoordinator {
                     }
                 }
             } catch {
+                endOverlayAttempt(token)
                 showError(error)
             }
         }
@@ -158,6 +202,10 @@ final class CaptureCoordinator {
     }
 
     private func startFullScreenVideoRecording() {
+        if overlayGate.isBusy {
+            cancelCaptureOverlay()
+            return
+        }
         guard !isStartingRecording else { return }
         isStartingRecording = true
         Task {
@@ -214,15 +262,16 @@ final class CaptureCoordinator {
 
     private func startRegionVideoRecording() {
         guard !isStartingRecording else { return }
+        guard let token = beginOverlayAttempt() else { return }
         Task {
             await ensureMicrophonePermissionOrWarn()
             do {
                 let content = try await manager.shareableContent()
                 let selector = RegionSelectorController()
-                self.regionSelector = selector
+                guard self.presentOverlay(selector, token: token) else { return }
                 selector.start { [weak self] selection in
                     guard let self else { return }
-                    self.regionSelector = nil
+                    self.endOverlayAttempt(token)
                     guard let selection else { return }
                     let display = self.findDisplay(for: selection.screen, in: content) ?? content.displays.first
                     guard let display else {
@@ -249,6 +298,7 @@ final class CaptureCoordinator {
                     }
                 }
             } catch {
+                endOverlayAttempt(token)
                 showError(error)
             }
         }

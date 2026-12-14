@@ -6,75 +6,106 @@ struct RegionSelection {
 }
 
 @MainActor
-final class RegionSelectorController {
-    private var windows: [NSWindow] = []
-    private var completion: ((RegionSelection?) -> Void)?
+final class RegionSelectorController: CaptureOverlaySession<RegionSelection> {
+    private var pushedCursor = false
 
-    func start(completion: @escaping (RegionSelection?) -> Void) {
-        self.completion = completion
-        NSApp.activate(ignoringOtherApps: true)
-        for (index, screen) in NSScreen.screens.enumerated() {
-            let window = OverlayWindow(
-                contentRect: screen.frame,
-                styleMask: .borderless,
-                backing: .buffered,
-                defer: false,
-                screen: screen
-            )
-            window.isOpaque = false
-            window.backgroundColor = NSColor.black.withAlphaComponent(0.25)
-            window.level = .screenSaver
-            window.ignoresMouseEvents = false
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-            window.hasShadow = false
-
+    /// `screens` is injectable for tests; production uses every display.
+    func start(screens: [NSScreen] = NSScreen.screens,
+               completion: @escaping (RegionSelection?) -> Void) {
+        var overlays: [OverlayWindow] = []
+        for screen in screens {
+            let window = OverlayWindow.covering(frame: screen.frame, backgroundAlpha: 0.25)
             let view = RegionSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
             view.screenFrame = screen.frame
-            view.onCommit = { [weak self] rect in
-                self?.finish(selection: RegionSelection(rect: rect, screen: screen))
+            // Strong captures on purpose: the session must outlive its windows.
+            // teardown() drops the views, which breaks the cycle.
+            view.onCommit = { rect in
+                self.commit(RegionSelection(rect: rect, screen: screen))
             }
-            view.onCancel = { [weak self] in
-                self?.finish(selection: nil)
-            }
+            view.onCancel = { self.cancel() }
+            view.onActivity = { self.noteActivity() }
+            view.setAccessibilityLabel("Screenshot region selector. Drag to select, Escape to cancel.")
             window.contentView = view
-            window.orderFrontRegardless()
-            if index == 0 {
-                window.makeKeyAndOrderFront(nil)
-            }
             window.makeFirstResponder(view)
-            windows.append(window)
+            overlays.append(window)
         }
-        NSCursor.crosshair.push()
+        begin(windows: overlays, completion: completion)
+        if isActive {
+            NSCursor.crosshair.push()
+            pushedCursor = true
+        }
     }
 
-    private func finish(selection: RegionSelection?) {
-        NSCursor.pop()
-        for window in windows {
-            window.orderOut(nil)
-        }
-        windows.removeAll()
-        let cb = completion
-        completion = nil
-        if let s = selection, s.rect.width > 4, s.rect.height > 4 {
-            cb?(s)
+    private func commit(_ selection: RegionSelection) {
+        if selection.rect.width > 4, selection.rect.height > 4 {
+            finish(with: selection)
         } else {
-            cb?(nil)
+            cancel()
+        }
+    }
+
+    override func didTearDown() {
+        if pushedCursor {
+            NSCursor.pop()
+            pushedCursor = false
         }
     }
 }
 
-private final class RegionSelectionView: NSView {
+private final class RegionSelectionView: NSView, CaptureOverlayContentView {
     var screenFrame: NSRect = .zero
     var onCommit: ((CGRect) -> Void)?
     var onCancel: (() -> Void)?
+    var onActivity: (() -> Void)?
+
+    func detachCallbacks() {
+        onCommit = nil
+        onCancel = nil
+        onActivity = nil
+    }
 
     private var startPoint: NSPoint?
     private var currentRect: NSRect?
+    private var trackingArea: NSTrackingArea?
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let area = trackingArea { removeTrackingArea(area) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        makeOverlayWindowKeyIfNeeded()
+        onActivity?()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        makeOverlayWindowKeyIfNeeded()
+        onActivity?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onCancel?()
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
 
     override func mouseDown(with event: NSEvent) {
+        makeOverlayWindowKeyIfNeeded()
+        onActivity?()
         startPoint = convert(event.locationInWindow, from: nil)
         currentRect = NSRect(origin: startPoint!, size: .zero)
         needsDisplay = true
@@ -82,6 +113,7 @@ private final class RegionSelectionView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = startPoint else { return }
+        onActivity?()
         let p = convert(event.locationInWindow, from: nil)
         currentRect = NSRect(
             x: min(start.x, p.x),

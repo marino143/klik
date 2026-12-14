@@ -2,92 +2,98 @@ import AppKit
 import ScreenCaptureKit
 
 @MainActor
-final class WindowPickerController {
-    private let windows: [SCWindow]
-    private var overlayWindows: [NSWindow] = []
-    private var completion: ((SCWindow?) -> Void)?
+final class WindowPickerController: CaptureOverlaySession<SCWindow> {
+    private let pickableWindows: [SCWindow]
 
-    init(windows: [SCWindow]) {
-        self.windows = windows
+    init(windows: [SCWindow],
+         idleTimeout: TimeInterval = captureOverlayDefaultIdleTimeout,
+         notificationCenter: NotificationCenter = .default,
+         currentScreenFrames: @escaping () -> [NSRect] = { NSScreen.screens.map(\.frame) }) {
+        self.pickableWindows = windows
+        super.init(idleTimeout: idleTimeout, notificationCenter: notificationCenter,
+                   currentScreenFrames: currentScreenFrames)
     }
 
-    func start(completion: @escaping (SCWindow?) -> Void) {
-        self.completion = completion
-        guard !windows.isEmpty else {
+    /// `screens` is injectable for tests; production uses every display.
+    func start(screens: [NSScreen] = NSScreen.screens,
+               completion: @escaping (SCWindow?) -> Void) {
+        guard !pickableWindows.isEmpty else {
             completion(nil)
             return
         }
-        NSApp.activate(ignoringOtherApps: true)
-        for (index, screen) in NSScreen.screens.enumerated() {
-            let window = OverlayWindow(
-                contentRect: screen.frame,
-                styleMask: .borderless,
-                backing: .buffered,
-                defer: false,
-                screen: screen
-            )
-            window.isOpaque = false
-            window.backgroundColor = NSColor.black.withAlphaComponent(0.15)
-            window.level = .screenSaver
-            window.ignoresMouseEvents = false
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-            window.hasShadow = false
-
+        var overlays: [OverlayWindow] = []
+        for screen in screens {
+            let window = OverlayWindow.covering(frame: screen.frame, backgroundAlpha: 0.15)
             let view = WindowPickerView(frame: NSRect(origin: .zero, size: screen.frame.size))
             view.screen = screen
-            view.allWindows = windows
-            view.onPick = { [weak self] picked in
-                self?.finish(picked: picked)
-            }
-            view.onCancel = { [weak self] in
-                self?.finish(picked: nil)
-            }
+            view.allWindows = pickableWindows
+            // Strong captures on purpose; teardown() drops the views.
+            view.onPick = { picked in self.finish(with: picked) }
+            view.onCancel = { self.cancel() }
+            view.onActivity = { self.noteActivity() }
+            view.setAccessibilityLabel("Window picker. Click a window to capture it, Escape to cancel.")
             window.contentView = view
-            window.orderFrontRegardless()
-            if index == 0 {
-                window.makeKeyAndOrderFront(nil)
-            }
             window.makeFirstResponder(view)
-            overlayWindows.append(window)
+            overlays.append(window)
         }
-    }
-
-    private func finish(picked: SCWindow?) {
-        for w in overlayWindows {
-            w.orderOut(nil)
-        }
-        overlayWindows.removeAll()
-        let cb = completion
-        completion = nil
-        cb?(picked)
+        begin(windows: overlays, completion: completion)
     }
 }
 
-private final class WindowPickerView: NSView {
+private final class WindowPickerView: NSView, CaptureOverlayContentView {
     var screen: NSScreen?
     var allWindows: [SCWindow] = []
     var onPick: ((SCWindow) -> Void)?
     var onCancel: (() -> Void)?
+    var onActivity: (() -> Void)?
+
+    func detachCallbacks() {
+        onPick = nil
+        onCancel = nil
+        onActivity = nil
+    }
 
     private var hoveredWindow: SCWindow?
     private var trackingArea: NSTrackingArea?
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .group }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let area = trackingArea { removeTrackingArea(area) }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .mouseMoved, .inVisibleRect],
+            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
             owner: self
         )
         addTrackingArea(area)
         trackingArea = area
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        makeOverlayWindowKeyIfNeeded()
+        onActivity?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredWindow = nil
+        needsDisplay = true
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onCancel?()
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
+
     override func mouseMoved(with event: NSEvent) {
+        makeOverlayWindowKeyIfNeeded()
+        onActivity?()
         let p = convert(event.locationInWindow, from: nil)
         hoveredWindow = windowUnder(point: p)
         needsDisplay = true
@@ -111,14 +117,14 @@ private final class WindowPickerView: NSView {
     }
 
     private func windowUnder(point viewPoint: NSPoint) -> SCWindow? {
-        guard let screen else { return nil }
+        guard let screen, let primary = NSScreen.screens.first else { return nil }
         let globalPoint = NSPoint(
             x: screen.frame.origin.x + viewPoint.x,
             y: screen.frame.origin.y + viewPoint.y
         )
         let topLeftPoint = NSPoint(
             x: globalPoint.x,
-            y: NSScreen.screens.first!.frame.height - globalPoint.y
+            y: primary.frame.height - globalPoint.y
         )
         return allWindows
             .filter { $0.frame.contains(topLeftPoint) }
@@ -127,8 +133,8 @@ private final class WindowPickerView: NSView {
     }
 
     private func windowFrameInView(_ window: SCWindow) -> NSRect? {
-        guard let screen else { return nil }
-        let primaryHeight = NSScreen.screens.first!.frame.height
+        guard let screen, let primary = NSScreen.screens.first else { return nil }
+        let primaryHeight = primary.frame.height
         let topLeft = window.frame
         let globalY = primaryHeight - topLeft.origin.y - topLeft.height
         let viewX = topLeft.origin.x - screen.frame.origin.x

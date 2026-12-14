@@ -5,11 +5,12 @@ import Sparkle
 #endif
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var statusItem: NSStatusItem!
     private var hotkeyManager: HotkeyManager!
     private var captureCoordinator: CaptureCoordinator!
+    private var cancelCaptureItem: NSMenuItem?
     #if !APP_STORE
     private let updaterController = SPUStandardUpdaterController(
         startingUpdater: true,
@@ -39,6 +40,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
+        let cancelItem = NSMenuItem(title: "Cancel Capture", action: #selector(cancelCapture), keyEquivalent: "")
+        cancelItem.target = self
+        cancelItem.isHidden = true
+        menu.addItem(cancelItem)
+        cancelCaptureItem = cancelItem
         menu.addItem(makeMenuItem("Capture Region", key: "2", action: #selector(captureRegion)))
         menu.addItem(makeMenuItem("Capture Full Screen", key: "3", action: #selector(captureFullScreen)))
         menu.addItem(makeMenuItem("Capture Window", key: "4", action: #selector(captureWindow)))
@@ -88,6 +95,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.register(keyCode: UInt32(kVK_ANSI_5), modifiers: [.command, .shift]) { [weak self] in
             self?.toggleVideo()
         }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        cancelCaptureItem?.isHidden = !(captureCoordinator?.isCaptureOverlayActive ?? false)
+    }
+
+    @objc private func cancelCapture() {
+        captureCoordinator.cancelCaptureOverlay()
     }
 
     @objc private func captureRegion() {
